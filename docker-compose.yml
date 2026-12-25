@@ -1,0 +1,185 @@
+# Разработка. Запускайте через make: он передаёт сюда настройки из api/.env
+
+x-laravel-env: &laravel-env
+  APP_BASE_PATH: /var/www/laravel
+  XDEBUG_MODE: ${XDEBUG_MODE:-off}
+  XDEBUG_START: ${XDEBUG_START:-no}
+  XDEBUG_CLIENT_HOST: ${XDEBUG_CLIENT_HOST:-host.docker.internal}
+
+services:
+  # Сайт на Nuxt. Браузер видит только его: запросы /api/** Nuxt передаёт в Laravel
+  laravel-web-rr-nuxt:
+    build:
+      context: ./web
+      dockerfile: docker/node.Dockerfile
+      target: development
+    image: laravel-web-rr-nuxt:dev
+    pull_policy: never
+    container_name: laravel-web-rr-nuxt
+    init: true
+    restart: unless-stopped
+    environment:
+      NUXT_API_URL: http://laravel-roadrunner-nuxt:8000
+    volumes:
+      - ./web:/app
+      - web-node-modules:/app/node_modules
+    ports:
+      - "${WEB_PORT:-3000}:3000"
+    networks:
+      - laravel-roadrunner-nuxt-network
+    depends_on:
+      laravel-roadrunner-nuxt:
+        condition: service_started
+    healthcheck:
+      test: [ "CMD", "node", "-e", "fetch('http://127.0.0.1:3000/health').then(r => process.exit(r.ok ? 0 : 1), () => process.exit(1))" ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+
+  # Приложение Laravel (Octane): само отвечает на HTTP-запросы и держит код в памяти.
+  # Здесь worker перезапускается после каждого запроса, поэтому правки видны сразу
+  laravel-roadrunner-nuxt:
+    build:
+      context: ./api
+      dockerfile: docker/php.Dockerfile
+      target: development
+    image: laravel-roadrunner-nuxt:dev
+    pull_policy: never
+    container_name: laravel-roadrunner-nuxt
+    restart: unless-stopped
+    environment:
+      <<: *laravel-env
+      OCTANE_WORKERS: 2
+      OCTANE_MAX_REQUESTS: 1
+    volumes:
+      - ./api:/var/www/laravel
+    ports:
+      - "127.0.0.1:${APP_PORT:-8050}:8000"
+    networks:
+      - laravel-roadrunner-nuxt-network
+    depends_on:
+      laravel-postgres-rr-nuxt:
+        condition: service_healthy
+      laravel-redis-rr-nuxt:
+        condition: service_healthy
+    healthcheck:
+      test: [ "CMD", "curl", "-sf", "-o", "/dev/null", "http://127.0.0.1:8000/up" ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+  # Очередь — фоновые задачи. queue:listen сам замечает правки кода
+  laravel-queue-rr-nuxt:
+    image: laravel-roadrunner-nuxt:dev
+    pull_policy: never
+    container_name: laravel-queue-rr-nuxt
+    init: true
+    restart: unless-stopped
+    stop_signal: SIGTERM
+    environment:
+      <<: *laravel-env
+    volumes:
+      - ./api:/var/www/laravel
+    command: [ "php", "artisan", "queue:listen", "--tries=1" ]
+    networks:
+      - laravel-roadrunner-nuxt-network
+    depends_on:
+      laravel-roadrunner-nuxt:
+        condition: service_healthy
+
+  # Планировщик — задачи по расписанию
+  laravel-scheduler-rr-nuxt:
+    image: laravel-roadrunner-nuxt:dev
+    pull_policy: never
+    container_name: laravel-scheduler-rr-nuxt
+    init: true
+    restart: unless-stopped
+    stop_signal: SIGTERM
+    environment:
+      <<: *laravel-env
+    volumes:
+      - ./api:/var/www/laravel
+    command: [ "php", "artisan", "schedule:work" ]
+    networks:
+      - laravel-roadrunner-nuxt-network
+    depends_on:
+      laravel-roadrunner-nuxt:
+        condition: service_healthy
+
+  # База данных PostgreSQL
+  laravel-postgres-rr-nuxt:
+    image: postgres:18.7-alpine
+    container_name: laravel-postgres-rr-nuxt
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${DB_DATABASE}
+      POSTGRES_USER: ${DB_USERNAME}
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+      POSTGRES_HOST_AUTH_METHOD: scram-sha-256
+      POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256 --auth-local=scram-sha-256"
+    volumes:
+      - postgres-data:/var/lib/postgresql
+    ports:
+      - "127.0.0.1:${DB_FORWARD_PORT:-5432}:5432"
+    networks:
+      - laravel-roadrunner-nuxt-network
+    healthcheck:
+      test: [ "CMD-SHELL", "pg_isready -h 127.0.0.1 -p 5432 -U $$POSTGRES_USER -d $$POSTGRES_DB" ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  # Redis — кеш, сессии и очередь
+  laravel-redis-rr-nuxt:
+    image: redis:8.12.2-alpine
+    container_name: laravel-redis-rr-nuxt
+    restart: unless-stopped
+    command: [ "redis-server", "--appendonly", "yes", "--requirepass", "${REDIS_PASSWORD:-}" ]
+    environment:
+      REDISCLI_AUTH: ${REDIS_PASSWORD:-}
+    volumes:
+      - redis-data:/data
+    ports:
+      - "127.0.0.1:${REDIS_FORWARD_PORT:-6379}:6379"
+    networks:
+      - laravel-roadrunner-nuxt-network
+    healthcheck:
+      test: [ "CMD-SHELL", "redis-cli ping | grep -q PONG" ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  # Только для разработки: интерфейс управления БД (pgAdmin)
+  laravel-pgadmin-rr-nuxt:
+    image: dpage/pgadmin4:9.20
+    container_name: laravel-pgadmin-rr-nuxt
+    restart: unless-stopped
+    environment:
+      PGADMIN_DEFAULT_EMAIL: ${PGADMIN_DEFAULT_EMAIL}
+      PGADMIN_DEFAULT_PASSWORD: ${PGADMIN_DEFAULT_PASSWORD}
+    ports:
+      - "127.0.0.1:${PGADMIN_PORT:-8080}:80"
+    networks:
+      - laravel-roadrunner-nuxt-network
+    healthcheck:
+      test: [ "CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/misc/ping" ]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    depends_on:
+      laravel-postgres-rr-nuxt:
+        condition: service_healthy
+
+volumes:
+  postgres-data:
+  redis-data:
+  web-node-modules:
+
+networks:
+  laravel-roadrunner-nuxt-network:
+    driver: bridge

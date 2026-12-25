@@ -1,0 +1,31 @@
+# Настройки RoadRunner — сервера, который держит Laravel в памяти
+version: "3"
+
+# Нужен для make octane-reload
+rpc:
+  listen: tcp://127.0.0.1:6001
+
+http:
+  address: "0.0.0.0:8000"
+  # Наибольший размер запроса, МБ
+  max_request_size: 20
+  middleware: [ "static", "gzip" ]
+  static:
+    dir: "public"
+    forbid: [ ".php", ".htaccess" ]
+  pool:
+    num_workers: ${OCTANE_WORKERS:-4}
+    # Через сколько запросов процесс перезапускается: защита от утечек памяти
+    max_jobs: ${OCTANE_MAX_REQUESTS:-500}
+    allocate_timeout: 60s
+    destroy_timeout: 60s
+
+server:
+  command: "php vendor/laravel/octane/bin/roadrunner-worker"
+  relay: "pipes"
+
+logs:
+  mode: "production"
+  level: "info"
+  encoding: "json"
+  output: "stderr"
